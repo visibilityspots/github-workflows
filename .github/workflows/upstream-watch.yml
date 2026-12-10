@@ -2,6 +2,11 @@ name: upstream-watch
 
 # Opens a pull request when the upstream app of an image repo has a new release.
 #
+# Event-driven, no schedule: the caller runs on workflow_dispatch only, and Argus
+# starts it (generic notifier `github-dispatch`) when it sees a new upstream
+# version. Argus notifies once per version; a missed dispatch is started by hand
+# (`gh workflow run upstream-watch.yml -R <repo>`).
+#
 # The calling repo carries a script (default .github/upstream-bump.sh) that edits
 # the repo in place to the latest upstream version and prints that version. This
 # workflow commits the result on a branch upstream-bump/<version>-<hash>, tests it
@@ -12,9 +17,9 @@ name: upstream-watch
 # pull_request CI, which is why the test runs here. The repo setting "Allow
 # GitHub Actions to create and approve pull requests" must be on.
 #
-# A failing test still opens the PR, titled "TEST FAILED", so the next scheduled
-# run finds it and stops instead of failing again every day. A push to the PR
-# branch by a person then starts the normal pull_request CI.
+# A failing test still opens the PR, titled "TEST FAILED", so a second dispatch
+# for the same version finds it and stops. A push to the PR branch by a person
+# then starts the normal pull_request CI.
 # When the failure was the runner, not the bump (a 504 on a download), use
 # "Re-run failed jobs" on that run: the test runs again and the PR's title and
 # status follow the new result.

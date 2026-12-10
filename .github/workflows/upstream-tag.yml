@@ -4,7 +4,7 @@ name: upstream-tag
 #
 # The calling repo runs this on `pull_request: types: [closed]`. It acts only on
 # a merged PR from this repo whose branch is upstream-bump/* (upstream-watch.yml)
-# or dependabot/docker/* (a base image bump). The version comes from the repo's
+# or dependabot/docker/* or dependabot/pip/* (a base image or pinned package bump). The version comes from the repo's
 # bump script with --current at the merge commit (the same script upstream-watch
 # runs); the tag is v<version>-<N>, one above the highest existing N.
 #
@@ -36,7 +36,8 @@ jobs:
       github.event.pull_request.merged == true &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       (startsWith(github.event.pull_request.head.ref, 'upstream-bump/') ||
-       startsWith(github.event.pull_request.head.ref, 'dependabot/docker/'))
+       startsWith(github.event.pull_request.head.ref, 'dependabot/docker/') ||
+       startsWith(github.event.pull_request.head.ref, 'dependabot/pip/'))
     runs-on: ubuntu-24.04
     concurrency:
       group: upstream-tag-${{ github.repository }}
