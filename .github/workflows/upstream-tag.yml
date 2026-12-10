@@ -4,9 +4,9 @@ name: upstream-tag
 #
 # The calling repo runs this on `pull_request: types: [closed]`. It acts only on
 # a merged PR from this repo whose branch is upstream-bump/* (upstream-watch.yml)
-# or dependabot/docker/* (a base image bump). The version comes from `ARG VERSION`
-# in the Dockerfile at the merge commit; the tag is v<version>-<N>, one above the
-# highest existing N.
+# or dependabot/docker/* (a base image bump). The version comes from the repo's
+# bump script with --current at the merge commit (the same script upstream-watch
+# runs); the tag is v<version>-<N>, one above the highest existing N.
 #
 # A tag pushed with GITHUB_TOKEN starts no workflow, so this one dispatches the
 # caller's CI, trivy and docker-hub-description workflows on the new tag
@@ -19,6 +19,11 @@ name: upstream-tag
 on:
   workflow_call:
     inputs:
+      script:
+        description: Bump script in the calling repo; `<script> --current` prints the version.
+        required: false
+        type: string
+        default: .github/upstream-bump.sh
       workflows:
         description: Workflow files in the calling repo to dispatch on the new tag.
         required: false
@@ -45,6 +50,9 @@ jobs:
       SHA: ${{ github.event.pull_request.merge_commit_sha }}
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
       WORKFLOWS: ${{ inputs.workflows }}
+      SCRIPT: ${{ inputs.script }}
+      # bump scripts that read upstream at the pinned commit call the GitHub API
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -54,8 +62,8 @@ jobs:
       - name: Tag the merge commit
         id: tag
         run: |
-          version=$(sed -n 's/^ARG VERSION=//p' Dockerfile | head -n 1)
-          [[ "$version" =~ ^[0-9A-Za-z.]+$ ]] || { echo "no usable ARG VERSION in Dockerfile: '${version}'"; exit 1; }
+          version=$("./${SCRIPT}" --current)
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "unusable version from ${SCRIPT} --current: '${version}'"; exit 1; }
           git fetch --tags --force origin
           tag=$(git tag --points-at "$SHA" --list "v${version}-*" | sort -V | tail -n 1)
           if [ -n "$tag" ]; then
