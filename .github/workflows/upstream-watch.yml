@@ -39,7 +39,15 @@ on:
       version:
         description: >-
           Force this version instead of the latest (passed to the script as its
-          first argument). For test runs; leave empty on the schedule.
+          first argument). For test runs only.
+        required: false
+        type: string
+      expected:
+        description: >-
+          The version Argus saw upstream. Argus notifies once per version, so a
+          run that ends up proposing nothing while the repo is still below this
+          version fails (GitHub mails) instead of passing green. A trailing
+          Alpine package release (-rN) is ignored in the comparison.
         required: false
         type: string
       platforms:
@@ -94,8 +102,18 @@ jobs:
         env:
           VERSION: ${{ steps.bump.outputs.version }}
           NAME: ${{ inputs.name }}
+          EXPECTED: ${{ inputs.expected }}
         run: |
-          if git diff --quiet; then exit 0; fi
+          if git diff --quiet; then
+            open=$(gh pr list --state open --json headRefName --jq '[.[] | select(.headRefName | startswith("upstream-bump/"))] | length')
+            want=${EXPECTED%-r*}
+            if [ -n "$want" ] && [ "$open" = 0 ] &&
+               [ "$(printf '%s\n%s\n' "$VERSION" "$want" | sort -V | tail -n 1)" != "$VERSION" ]; then
+              echo "::error::Argus saw ${EXPECTED}, the bump script found nothing newer than ${VERSION} and no bump PR is open. Upstream is probably not complete yet (asset, image); start upstream-watch again later."
+              exit 1
+            fi
+            exit 0
+          fi
           # the hash is over the resulting files, so the same upstream state
           # always gives the same branch name and an open PR stops a rerun
           hash=$(git diff --name-only | sort | xargs cat | sha256sum | cut -c1-8)
