@@ -1,0 +1,82 @@
+name: upstream-tag
+
+# Tags and releases a merged version bump.
+#
+# The calling repo runs this on `pull_request: types: [closed]`. It acts only on
+# a merged PR from this repo whose branch is upstream-bump/* (upstream-watch.yml)
+# or dependabot/docker/* (a base image bump). The version comes from `ARG VERSION`
+# in the Dockerfile at the merge commit; the tag is v<version>-<N>, one above the
+# highest existing N.
+#
+# A tag pushed with GITHUB_TOKEN starts no workflow, so this one dispatches the
+# caller's CI, trivy and docker-hub-description workflows on the new tag
+# (workflow_dispatch is the exception to that rule). Those callers therefore
+# need `workflow_dispatch:`.
+#
+# A rerun is safe: when a v<version>-* tag already points at the merge commit,
+# that tag is reused and only the dispatches run again.
+
+on:
+  workflow_call:
+    inputs:
+      workflows:
+        description: Workflow files in the calling repo to dispatch on the new tag.
+        required: false
+        type: string
+        default: main.yml trivy.yml docker-hub-description.yml
+
+jobs:
+  tag:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (startsWith(github.event.pull_request.head.ref, 'upstream-bump/') ||
+       startsWith(github.event.pull_request.head.ref, 'dependabot/docker/'))
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: upstream-tag-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.merge_commit_sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      WORKFLOWS: ${{ inputs.workflows }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - name: Tag the merge commit
+        id: tag
+        run: |
+          version=$(sed -n 's/^ARG VERSION=//p' Dockerfile | head -n 1)
+          [[ "$version" =~ ^[0-9A-Za-z.]+$ ]] || { echo "no usable ARG VERSION in Dockerfile: '${version}'"; exit 1; }
+          git fetch --tags --force origin
+          tag=$(git tag --points-at "$SHA" --list "v${version}-*" | sort -V | tail -n 1)
+          if [ -n "$tag" ]; then
+            echo "reusing ${tag}, already on ${SHA}"
+          else
+            n=$(git tag --list "v${version}-*" | sed "s/^v${version}-//" | grep -E '^[0-9]+$' | sort -n | tail -n 1)
+            tag="v${version}-$(( ${n:-0} + 1 ))"
+            git tag "$tag" "$SHA"
+            git push origin "refs/tags/${tag}"
+            echo "tagged ${SHA} as ${tag}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Start the release workflows on the tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          for wf in $WORKFLOWS; do
+            gh workflow run "$wf" --ref "$TAG"
+            echo "dispatched ${wf} on ${TAG}"
+          done
+
+      - name: Delete the merged branch
+        run: git push origin --delete "$HEAD_REF" || echo "branch already gone"

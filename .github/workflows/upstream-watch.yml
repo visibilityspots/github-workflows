@@ -1,0 +1,163 @@
+name: upstream-watch
+
+# Opens a pull request when the upstream app of an image repo has a new release.
+#
+# The calling repo carries a script (default .github/upstream-bump.sh) that edits
+# the repo in place to the latest upstream version and prints that version. This
+# workflow commits the result on a branch upstream-bump/<version>-<hash>, tests it
+# with the test job of main.yml, and opens a PR with the result as a commit status.
+# Jan merges; upstream-tag.yml then tags and releases.
+#
+# Everything runs on the default GITHUB_TOKEN. A PR opened with it starts no
+# pull_request CI, which is why the test runs here. The repo setting "Allow
+# GitHub Actions to create and approve pull requests" must be on.
+#
+# A failing test still opens the PR, titled "TEST FAILED", so the next scheduled
+# run finds it and stops instead of failing again every day. A push to the PR
+# branch by a person then starts the normal pull_request CI.
+
+on:
+  workflow_call:
+    inputs:
+      script:
+        description: Bump script in the calling repo, run from its root.
+        required: false
+        type: string
+        default: .github/upstream-bump.sh
+      name:
+        description: What is bumped, for the commit message (e.g. baikal).
+        required: true
+        type: string
+      version:
+        description: >-
+          Force this version instead of the latest (passed to the script as its
+          first argument). For test runs; leave empty on the schedule.
+        required: false
+        type: string
+      platforms:
+        required: false
+        type: string
+      run_args:
+        required: false
+        type: string
+      goss_cmd:
+        required: false
+        type: string
+    secrets:
+      GOSS_CMD:
+        required: false
+
+jobs:
+  bump:
+    # a dispatch on a tag ref would also let main.yml's deploy job start
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      branch: ${{ steps.push.outputs.branch }}
+      version: ${{ steps.bump.outputs.version }}
+      sha: ${{ steps.push.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Run the bump script
+        id: bump
+        env:
+          SCRIPT: ${{ inputs.script }}
+          FORCE_VERSION: ${{ inputs.version }}
+        run: |
+          version=$("./${SCRIPT}" ${FORCE_VERSION:+"$FORCE_VERSION"})
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if git diff --quiet; then
+            echo "up to date at ${version}"
+          else
+            git diff --stat
+          fi
+
+      - name: Commit and push the bump branch
+        id: push
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+          NAME: ${{ inputs.name }}
+        run: |
+          if git diff --quiet; then exit 0; fi
+          # the hash is over the resulting files, so the same upstream state
+          # always gives the same branch name and an open PR stops a rerun
+          hash=$(git diff --name-only | sort | xargs cat | sha256sum | cut -c1-8)
+          branch="upstream-bump/${VERSION}-${hash}"
+          if [ "$(gh pr list --head "$branch" --state open --json number --jq length)" != 0 ]; then
+            echo "an open PR already proposes ${branch}"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git commit -am "build(deps): bump ${NAME} to ${VERSION}"
+          git push --force origin "$branch"
+          echo "branch=${branch}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: bump
+    if: needs.bump.outputs.branch != ''
+    permissions:
+      contents: read
+    uses: visibilityspots/github-workflows/.github/workflows/main.yml@main
+    with:
+      ref: ${{ needs.bump.outputs.branch }}
+      platforms: ${{ inputs.platforms }}
+      run_args: ${{ inputs.run_args }}
+      goss_cmd: ${{ inputs.goss_cmd }}
+    secrets:
+      GOSS_CMD: ${{ secrets.GOSS_CMD }}
+
+  pr:
+    needs: [bump, test]
+    if: always() && needs.bump.outputs.branch != '' && (needs.test.result == 'success' || needs.test.result == 'failure')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ needs.bump.outputs.branch }}
+      SHA: ${{ needs.bump.outputs.sha }}
+      VERSION: ${{ needs.bump.outputs.version }}
+      NAME: ${{ inputs.name }}
+      RESULT: ${{ needs.test.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Report the test result on the commit
+        run: |
+          gh api "repos/${GH_REPO}/statuses/${SHA}" \
+            -f state="$RESULT" -f context=upstream-watch/dgoss \
+            -f target_url="$RUN_URL" -f description="build + dgoss on ${BRANCH}"
+
+      - name: Open the pull request
+        run: |
+          title="build(deps): bump ${NAME} to ${VERSION}"
+          [ "$RESULT" = success ] || title="TEST FAILED: ${title}"
+          body=$(printf '%s\n' \
+            "Opened by upstream-watch: ${NAME} ${VERSION} is out." \
+            "" \
+            "- build + dgoss on this branch: **${RESULT}** ([run](${RUN_URL}))" \
+            "- the SHA256 in the Dockerfile is computed from the same download; it pins the build to what you review here, it does not prove the zip is genuine" \
+            "" \
+            "Merging tags and releases it (upstream-tag.yml). Closing it does nothing.")
+          number=$(gh pr create --head "$BRANCH" --base main --title "$title" --body "$body" | sed 's|.*/||')
+          echo "opened #${number}"
+          # older bump PRs are superseded by this one
+          gh pr list --state open --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"upstream-bump/\")) | select(.headRefName != \"${BRANCH}\") | .number" |
+            while read -r old; do
+              gh pr close "$old" --delete-branch --comment "Superseded by #${number}."
+            done
